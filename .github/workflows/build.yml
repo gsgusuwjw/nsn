@@ -1,0 +1,725 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Generate project
+        run: |
+          rm -rf app
+          mkdir -p app/src/main/java/com/example/bassapp
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "BassBooster"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.bassapp"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.bassapp"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 6
+                  versionName = "6.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.activity:activity-ktx:1.9.1")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:icon="@android:drawable/ic_media_play"
+                  android:label="Bass Booster"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".FxService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/bassapp/Engine.kt
+          package com.example.bassapp
+
+          import android.media.audiofx.BassBoost
+          import android.media.audiofx.Equalizer
+          import android.media.audiofx.LoudnessEnhancer
+          import android.media.audiofx.Virtualizer
+          import kotlin.math.log10
+
+          class Chain(val session: Int) {
+              private var bass: BassBoost? = null
+              private var loud: LoudnessEnhancer? = null
+              private var eq: Equalizer? = null
+              private var virt: Virtualizer? = null
+
+              init {
+                  bass = try { BassBoost(0, session).apply { enabled = true } } catch (e: Throwable) { null }
+                  loud = try { LoudnessEnhancer(session).apply { enabled = true } } catch (e: Throwable) { null }
+                  eq = try { Equalizer(0, session).apply { enabled = true } } catch (e: Throwable) { null }
+                  virt = try { Virtualizer(0, session).apply { enabled = true } } catch (e: Throwable) { null }
+              }
+
+              val ok: Boolean get() = bass != null || loud != null || eq != null || virt != null
+
+              fun apply(volume: Int, drive: Int, active: Set<String>) {
+                  val fd = "Full Distort" in active
+                  val de = "Sonic Destructor" in active
+
+                  var gainMb = when {
+                      volume <= 0 -> -9000
+                      volume < 100 -> (2000.0 * log10(volume / 100.0)).toInt()
+                      else -> (volume - 100) * 15
+                  }
+                  if (fd) gainMb += drive * 20
+                  if (de) gainMb += drive * 35
+                  if ("Loud Mode" in active) gainMb += 800
+                  try { loud?.setTargetGain(gainMb) } catch (_: Throwable) {}
+
+                  val bassStrength = when {
+                      fd || de -> 1000
+                      "Bass Boost" in active -> 700
+                      else -> 0
+                  }
+                  try {
+                      bass?.let { if (it.strengthSupported) it.setStrength(bassStrength.toShort()) }
+                  } catch (_: Throwable) {}
+
+                  try {
+                      eq?.let { e ->
+                          val lo = e.bandLevelRange[0].toInt()
+                          val hi = e.bandLevelRange[1].toInt()
+                          for (band in 0 until e.numberOfBands) {
+                              val hz = e.getCenterFreq(band.toShort()) / 1000
+                              var level = 0
+                              if ("Bass Boost" in active && hz < 250) level += hi / 2
+                              if (fd) {
+                                  level += hi / 2
+                                  if (hz < 400) level += hi / 2
+                              }
+                              if (de) level += hi
+                              if ("Treble Boost" in active && hz > 4000) level += hi * 2 / 3
+                              if ("Vocal Boost" in active && hz in 1000..4000) level += hi / 2
+                              e.setBandLevel(band.toShort(), level.coerceIn(lo, hi).toShort())
+                          }
+                      }
+                  } catch (_: Throwable) {}
+
+                  try {
+                      virt?.let {
+                          if (it.strengthSupported) {
+                              it.setStrength((if ("3D Surround" in active) 1000 else 0).toShort())
+                          }
+                      }
+                  } catch (_: Throwable) {}
+              }
+
+              fun release() {
+                  try { bass?.release() } catch (_: Throwable) {}
+                  try { loud?.release() } catch (_: Throwable) {}
+                  try { eq?.release() } catch (_: Throwable) {}
+                  try { virt?.release() } catch (_: Throwable) {}
+                  bass = null; loud = null; eq = null; virt = null
+              }
+          }
+
+          object Engine {
+              @Volatile var running = false
+              @Volatile var volume = 100
+              @Volatile var drive = 70
+              @Volatile var active: Set<String> = emptySet()
+              var perApp = false
+
+              private val known = mutableSetOf<Int>()
+              private val chains = mutableMapOf<Int, Chain>()
+
+              val globalOk: Boolean get() = chains.containsKey(0)
+              val appCount: Int get() = chains.keys.count { it != 0 }
+
+              fun start() {
+                  running = true
+                  rebuild()
+              }
+
+              fun stop() {
+                  running = false
+                  chains.values.forEach { it.release() }
+                  chains.clear()
+              }
+
+              fun rebuild() {
+                  chains.values.forEach { it.release() }
+                  chains.clear()
+                  if (!running) return
+                  if (!perApp) attach(0) else known.toList().forEach { attach(it) }
+              }
+
+              fun onSessionOpen(id: Int) {
+                  known.add(id)
+                  if (running && perApp) attach(id)
+              }
+
+              fun onSessionClose(id: Int) {
+                  known.remove(id)
+                  chains.remove(id)?.release()
+              }
+
+              private fun attach(id: Int) {
+                  if (chains.containsKey(id)) return
+                  val c = Chain(id)
+                  if (c.ok) {
+                      chains[id] = c
+                      c.apply(volume, drive, active)
+                  } else {
+                      c.release()
+                  }
+              }
+
+              fun applyAll() {
+                  chains.values.forEach { it.apply(volume, drive, active) }
+              }
+
+              fun toggle(name: String) {
+                  val s = active.toMutableSet()
+                  if (s.contains(name)) {
+                      s.remove(name)
+                  } else {
+                      s.add(name)
+                      if (name == "Full Distort") s.remove("Sonic Destructor")
+                      if (name == "Sonic Destructor") s.remove("Full Distort")
+                  }
+                  active = s
+                  applyAll()
+              }
+
+              fun reset() {
+                  active = emptySet()
+                  applyAll()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/bassapp/FxService.kt
+          package com.example.bassapp
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.ServiceInfo
+          import android.media.audiofx.AudioEffect
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.ServiceCompat
+          import androidx.core.content.ContextCompat
+
+          class FxService : Service() {
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      val id = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
+                      if (id <= 0) return
+                      when (intent.action) {
+                          AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> Engine.onSessionOpen(id)
+                          AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> Engine.onSessionClose(id)
+                      }
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(
+                          NotificationChannel("bass", "Audio engine", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+                  val open = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n: Notification = NotificationCompat.Builder(this, "bass")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle("Bass Booster is running")
+                      .setContentText("Tap to open.")
+                      .setContentIntent(open)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      ServiceCompat.startForeground(this, 1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                  } else {
+                      startForeground(1, n)
+                  }
+
+                  val filter = IntentFilter()
+                  filter.addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                  filter.addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+                  ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+
+                  Engine.start()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onDestroy() {
+                  try { unregisterReceiver(receiver) } catch (_: Throwable) {}
+                  Engine.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/bassapp/MainActivity.kt
+          package com.example.bassapp
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.GridLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.appcompat.widget.SwitchCompat
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var pill: TextView
+              private lateinit var info: TextView
+              private lateinit var btnPower: Button
+              private val tiles = LinkedHashMap<String, LinearLayout>()
+              private val handler = Handler(Looper.getMainLooper())
+
+              private val fx = listOf(
+                  Pair("Bass Boost", "Deep punchy lows"),
+                  Pair("Full Distort", "Crunch on everything"),
+                  Pair("Sonic Destructor", "Maximum wreck"),
+                  Pair("Treble Boost", "Sharp crisp highs"),
+                  Pair("Vocal Boost", "Voices cut through"),
+                  Pair("3D Surround", "Wide stereo field"),
+                  Pair("Loud Mode", "Extra loudness")
+              )
+
+              private val notifPerm =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      refresh()
+                      handler.postDelayed(this, 700)
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun c(s: String) = Color.parseColor(s)
+
+              private fun box(color: Int, radius: Int, strokeColor: Int = 0, strokeDp: Int = 1): GradientDrawable {
+                  val g = GradientDrawable()
+                  g.setColor(color)
+                  g.cornerRadius = dp(radius).toFloat()
+                  if (strokeColor != 0) g.setStroke(dp(strokeDp), strokeColor)
+                  return g
+              }
+
+              private fun grad(c1: Int, c2: Int, radius: Int): GradientDrawable {
+                  val g = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(c1, c2))
+                  g.cornerRadius = dp(radius).toFloat()
+                  return g
+              }
+
+              private fun tv(text: String, size: Float, color: Int, bold: Boolean = false): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = size
+                  t.setTextColor(color)
+                  if (bold) t.setTypeface(t.typeface, Typeface.BOLD)
+                  return t
+              }
+
+              private fun card(): LinearLayout {
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.background = box(c("#16161E"), 22, c("#2B2B3A"))
+                  l.setPadding(dp(18), dp(18), dp(18), dp(18))
+                  val lp = LinearLayout.LayoutParams(-1, -2)
+                  lp.topMargin = dp(14)
+                  l.layoutParams = lp
+                  return l
+              }
+
+              private fun label(text: String): TextView {
+                  val t = tv(text, 12f, c("#8A8A9A"), true)
+                  t.letterSpacing = 0.15f
+                  return t
+              }
+
+              private fun slider(maxV: Int, prog: Int, color: Int, onChange: (Int) -> Unit): SeekBar {
+                  val s = SeekBar(this)
+                  s.max = maxV
+                  s.progress = prog
+                  s.progressTintList = ColorStateList.valueOf(color)
+                  s.thumbTintList = ColorStateList.valueOf(color)
+                  s.progressBackgroundTintList = ColorStateList.valueOf(c("#3A3A4C"))
+                  s.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                          onChange(p)
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+                  return s
+              }
+
+              private fun plainButton(text: String): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.isAllCaps = false
+                  b.textSize = 14f
+                  b.setTextColor(Color.WHITE)
+                  b.setTypeface(b.typeface, Typeface.BOLD)
+                  b.stateListAnimator = null
+                  return b
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = c("#0B0B10")
+                  window.navigationBarColor = c("#150B1F")
+
+                  val scroll = ScrollView(this)
+                  scroll.background = GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM,
+                      intArrayOf(c("#0B0B10"), c("#120C1C"), c("#1E0B22"))
+                  )
+                  scroll.isFillViewport = true
+                  scroll.fitsSystemWindows = true
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(18), dp(20), dp(18), dp(24))
+                  scroll.addView(root)
+
+                  // Header
+                  val head = LinearLayout(this)
+                  head.gravity = Gravity.CENTER_VERTICAL
+                  val titles = LinearLayout(this)
+                  titles.orientation = LinearLayout.VERTICAL
+                  val title = tv("BASS BOOSTER", 26f, Color.WHITE, true)
+                  title.letterSpacing = 0.08f
+                  titles.addView(title)
+                  titles.addView(tv("Sonic Destroyer Edition", 13f, c("#B14DFF"), true))
+                  head.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+                  pill = tv("OFF", 12f, c("#8A8A9A"), true)
+                  pill.background = box(c("#1E1E28"), 30, c("#38384A"))
+                  pill.setPadding(dp(14), dp(7), dp(14), dp(7))
+                  head.addView(pill)
+                  root.addView(head)
+
+                  // Engine card
+                  val hero = card()
+                  val heroBg = grad(c("#1A1230"), c("#2A0F2A"), 26)
+                  heroBg.setStroke(dp(1), c("#4A2A6A"))
+                  hero.background = heroBg
+                  val heroTitle = label("AUDIO ENGINE")
+                  hero.addView(heroTitle)
+                  btnPower = plainButton("START ENGINE")
+                  btnPower.textSize = 16f
+                  btnPower.letterSpacing = 0.1f
+                  val plp = LinearLayout.LayoutParams(-1, dp(60))
+                  plp.topMargin = dp(12)
+                  btnPower.layoutParams = plp
+                  hero.addView(btnPower)
+                  info = tv("", 12f, c("#9A8FB5"))
+                  info.gravity = Gravity.CENTER
+                  info.setPadding(0, dp(10), 0, 0)
+                  hero.addView(info)
+                  val how = tv("Start the engine, then play music in any app. Use your phone's normal volume buttons.", 11f, c("#8A7FA5"))
+                  how.gravity = Gravity.CENTER
+                  how.setPadding(0, dp(8), 0, 0)
+                  hero.addView(how)
+                  root.addView(hero)
+
+                  btnPower.setOnClickListener {
+                      if (Engine.running) {
+                          stopService(Intent(this, FxService::class.java))
+                          Engine.stop()
+                      } else {
+                          ContextCompat.startForegroundService(this, Intent(this, FxService::class.java))
+                      }
+                      handler.postDelayed({ refresh() }, 500)
+                      refresh()
+                  }
+
+                  // Volume card
+                  val volCard = card()
+                  volCard.addView(label("VOLUME BOOST"))
+                  val volTxt = tv("${Engine.volume}%", 52f, Color.WHITE, true)
+                  volTxt.gravity = Gravity.CENTER
+                  volTxt.setPadding(0, dp(4), 0, 0)
+                  volCard.addView(volTxt)
+                  volCard.addView(slider(200, Engine.volume, c("#00E5FF")) {
+                      Engine.volume = it
+                      volTxt.text = "$it%"
+                      Engine.applyAll()
+                  })
+                  val scale = LinearLayout(this)
+                  val s0 = tv("0", 12f, c("#6A6A7A"))
+                  val s1 = tv("100", 12f, c("#6A6A7A"))
+                  s1.gravity = Gravity.CENTER
+                  val s2 = tv("200", 12f, c("#6A6A7A"))
+                  s2.gravity = Gravity.END
+                  scale.addView(s0, LinearLayout.LayoutParams(0, -2, 1f))
+                  scale.addView(s1, LinearLayout.LayoutParams(0, -2, 1f))
+                  scale.addView(s2, LinearLayout.LayoutParams(0, -2, 1f))
+                  volCard.addView(scale)
+                  val volNote = tv("Software gain only. Your phone's real volume is never changed.", 11f, c("#6A6A7A"))
+                  volNote.gravity = Gravity.CENTER
+                  volNote.setPadding(0, dp(10), 0, 0)
+                  volCard.addView(volNote)
+                  root.addView(volCard)
+
+                  // Destruction card
+                  val drvCard = card()
+                  val drvRow = LinearLayout(this)
+                  drvRow.addView(label("DESTRUCTION"), LinearLayout.LayoutParams(0, -2, 1f))
+                  val drvTxt = tv("${Engine.drive}%", 14f, c("#FF3D6E"), true)
+                  drvRow.addView(drvTxt)
+                  drvCard.addView(drvRow)
+                  drvCard.addView(slider(100, Engine.drive, c("#FF3D6E")) {
+                      Engine.drive = it
+                      drvTxt.text = "$it%"
+                      Engine.applyAll()
+                  })
+                  val drvNote = tv("How hard Full Distort and Sonic Destructor hit.", 11f, c("#6A6A7A"))
+                  drvNote.setPadding(0, dp(6), 0, 0)
+                  drvCard.addView(drvNote)
+                  root.addView(drvCard)
+
+                  // Effects card
+                  val fxCard = card()
+                  val fxLabel = label("SOUND EFFECTS")
+                  fxLabel.setPadding(dp(4), dp(2), 0, dp(8))
+                  fxCard.addView(fxLabel)
+                  val grid = GridLayout(this)
+                  grid.columnCount = 2
+                  for ((name, desc) in fx) {
+                      val tile = LinearLayout(this)
+                      tile.orientation = LinearLayout.VERTICAL
+                      tile.setPadding(dp(14), dp(16), dp(14), dp(16))
+                      tile.isClickable = true
+                      val glp = GridLayout.LayoutParams(
+                          GridLayout.spec(GridLayout.UNDEFINED, 1f),
+                          GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                      )
+                      glp.width = 0
+                      glp.setMargins(dp(5), dp(5), dp(5), dp(5))
+                      tile.layoutParams = glp
+                      tile.setOnClickListener {
+                          Engine.toggle(name)
+                          refreshTiles()
+                      }
+                      tile.addView(tv(name, 15f, Color.WHITE, true))
+                      val descTv = tv(desc, 12f, c("#8A8A9A"))
+                      descTv.setPadding(0, dp(3), 0, 0)
+                      tile.addView(descTv)
+                      tiles[name] = tile
+                      grid.addView(tile)
+                  }
+                  fxCard.addView(grid)
+                  val reset = plainButton("Reset All Effects")
+                  reset.background = box(c("#1E1E28"), 16, c("#44445A"))
+                  val rlp = LinearLayout.LayoutParams(-1, dp(48))
+                  rlp.topMargin = dp(8)
+                  reset.layoutParams = rlp
+                  reset.setOnClickListener {
+                      Engine.reset()
+                      refreshTiles()
+                  }
+                  fxCard.addView(reset)
+                  root.addView(fxCard)
+
+                  // Compatibility card
+                  val compCard = card()
+                  val compRow = LinearLayout(this)
+                  compRow.gravity = Gravity.CENTER_VERTICAL
+                  val compText = LinearLayout(this)
+                  compText.orientation = LinearLayout.VERTICAL
+                  compText.addView(tv("Compatibility mode", 14f, Color.WHITE, true))
+                  compText.addView(tv("Turn on if effects do nothing, then restart your music", 11f, c("#8A8A9A")))
+                  compRow.addView(compText, LinearLayout.LayoutParams(0, -2, 1f))
+                  val sw = SwitchCompat(this)
+                  sw.isChecked = Engine.perApp
+                  sw.setOnCheckedChangeListener { _, checked ->
+                      Engine.perApp = checked
+                      Engine.rebuild()
+                      refresh()
+                  }
+                  compRow.addView(sw)
+                  compCard.addView(compRow)
+                  root.addView(compCard)
+
+                  val warn = tv("Warning: Sonic Destructor at high volume can damage speakers and hearing. Start low.", 12f, c("#6A6A7A"))
+                  warn.gravity = Gravity.CENTER
+                  warn.setPadding(dp(10), dp(20), dp(10), 0)
+                  root.addView(warn)
+
+                  setContentView(scroll)
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+
+                  refreshTiles()
+                  refresh()
+              }
+
+              private fun refreshTiles() {
+                  for ((name, tile) in tiles) {
+                      if (name in Engine.active) {
+                          val g = grad(c("#5A1240"), c("#2A1050"), 16)
+                          g.setStroke(dp(2), c("#FF3D6E"))
+                          tile.background = g
+                      } else {
+                          tile.background = box(c("#1E1E28"), 16, c("#33334A"))
+                      }
+                  }
+              }
+
+              private fun refresh() {
+                  val on = Engine.running
+                  pill.text = if (on) "ACTIVE" else "OFF"
+                  pill.setTextColor(c(if (on) "#4CD964" else "#8A8A9A"))
+                  btnPower.text = if (on) "STOP ENGINE" else "START ENGINE"
+                  btnPower.background = if (on) {
+                      box(c("#1E1E28"), 18, c("#FF3D6E"), 2)
+                  } else {
+                      grad(c("#FF3D6E"), c("#FF8A3D"), 18)
+                  }
+                  info.text = when {
+                      !on -> "Engine is off."
+                      Engine.globalOk -> "System-wide mode attached"
+                      Engine.appCount > 0 -> "Enhancing ${Engine.appCount} app session(s)"
+                      Engine.perApp -> "Compatibility mode: waiting for an app to play audio..."
+                      else -> "System-wide mode not supported here. Try Compatibility mode."
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
+
+              override fun onPause() {
+                  handler.removeCallbacks(ticker)
+                  super.onPause()
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: bass-booster-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
